@@ -1,0 +1,15 @@
+# Changelog
+
+## 0.1.0
+
+- Initial release: `session_handoff` tool plus `/handoff-new` command. The agent writes a
+  self-contained brief, the run ends, a `/new`-equivalent session starts with `parentSession` lineage,
+  and the brief is sent there as its first message so work continues unattended.
+- `agent-handoff` skill for discovery and brief-writing guidance.
+- `pi-agent-handoff-patch`: idempotent bridge that teaches the installed `pi-subagents` session-switch
+  guard to honor `PI_SUBAGENTS_SWITCH_*`, so an unattended handoff no longer blocks on its TUI select
+  (`--check` / `--revert` supported; backups under `state/agent-handoff/pi-subagents-backup/`).
+- Config file `agent-handoff.json` (`switchPolicy`, `switchPromptTimeoutMs`, `switchTimeoutAnswer`,
+  `minBriefChars`), mirrored into the environment on load and on every `session_start`.
+- Guards: TUI-only, one handoff per run, 15 s debounce, brief 40 chars – 32 KiB, subagent children
+  excluded, and a session-start warning when the `pi-subagents` patch is missing.

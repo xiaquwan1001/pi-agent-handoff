@@ -1,0 +1,61 @@
+{
+  "name": "pi-agent-handoff",
+  "version": "0.1.0",
+  "description": "Agent-initiated session handoff for the Pi coding agent: the agent writes a self-contained brief, /new-equivalent session swap happens on its own, and the brief kicks off the replacement session.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-coding-agent",
+    "handoff",
+    "session",
+    "new-session",
+    "context",
+    "subagents"
+  ],
+  "type": "module",
+  "license": "MIT",
+  "author": "Qianhui Xu",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xiaquwan1001/pi-agent-handoff.git"
+  },
+  "homepage": "https://github.com/xiaquwan1001/pi-agent-handoff#readme",
+  "bugs": {
+    "url": "https://github.com/xiaquwan1001/pi-agent-handoff/issues"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "bin": {
+    "pi-agent-handoff-patch": "./bin/pi-agent-handoff-patch"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/pi-agent-handoff.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "files": [
+    "extensions",
+    "bin",
+    "skills",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\"",
+    "check": "node -e \"import('./extensions/pi-agent-handoff.ts').then(m=>console.log('pi-agent-handoff: import ok, default =', typeof m.default))\"",
+    "pack:dry": "npm pack --dry-run",
+    "validate": "npm run test && npm run check && npm run pack:dry"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.0.0",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "typebox": "^1.4.7"
+  }
+}

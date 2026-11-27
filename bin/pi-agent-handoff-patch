@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Teach the installed `pi-subagents` session-switch guard to stop blocking unattended switches.
+
+Why this exists
+---------------
+`pi-subagents` asks (TUI select) what to do with background subagent work whenever a session switch
+has outstanding work: "Stay here" / "Switch and take the work" / "Switch and leave the work here".
+Only RPC mode passes a timeout, so in TUI the select waits forever and the session is stuck. An
+agent-initiated handoff (no human around) therefore deadlocks.
+
+Upstream proposal (config option `sessionSwitch.policy` / `promptTimeoutMs`) is filed against
+nicobailon/pi-subagents. Until it ships, this script patches the installed bundle to honor
+environment variables, which `pi-agent-handoff` keeps in sync with `agent-handoff.json`:
+
+    PI_SUBAGENTS_SWITCH_ANSWER=take|leave|stay         one-shot answer (set during a handoff)
+    PI_SUBAGENTS_SWITCH_POLICY=take|leave|stay         standing policy: skip the select
+    PI_SUBAGENTS_SWITCH_PROMPT_TIMEOUT_MS=180000       select timeout (TUI too); 0/absent = forever
+    PI_SUBAGENTS_SWITCH_TIMEOUT_ANSWER=take|leave|stay what a timed-out select means (default take)
+
+Usage
+-----
+    pi-agent-handoff-patch            apply (idempotent; no-op when already patched)
+    pi-agent-handoff-patch --check    exit 0 = patched, 1 = missing/unpatched, 2 = not installed
+    pi-agent-handoff-patch --revert   restore the pre-patch file from the backup
+
+`pi install npm:pi-subagents` rewrites `node_modules`, wiping the patch: re-run this afterwards
+(`pi-agent-handoff` warns at session start when it notices).
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from pathlib import Path
+
+MARK = "/* pi-switch-policy patch */"
+
+HELPERS = f"""{MARK}
+function piSwitchEnv(name) {{
+  try {{
+    const value = (process.env[name] ?? "").trim().toLowerCase();
+    return value || void 0;
+  }} catch {{
+    return void 0;
+  }}
+}}
+function piSwitchForcedAnswer() {{
+  const oneShot = piSwitchEnv("PI_SUBAGENTS_SWITCH_ANSWER");
+  if (oneShot === "take" || oneShot === "leave" || oneShot === "stay") return oneShot;
+  const policy = piSwitchEnv("PI_SUBAGENTS_SWITCH_POLICY");
+  if (policy === "take" || policy === "leave" || policy === "stay") return policy;
+  return void 0;
+}}
+function piSwitchPromptTimeoutMs(mode) {{
+  const raw = piSwitchEnv("PI_SUBAGENTS_SWITCH_PROMPT_TIMEOUT_MS");
+  const ms = raw ? Number(raw) : NaN;
+  if (Number.isFinite(ms) && ms > 0) return ms;
+  return mode === "rpc" ? RPC_PROMPT_TIMEOUT_MS : void 0;
+}}
+function piSwitchTimeoutAnswer() {{
+  const value = piSwitchEnv("PI_SUBAGENTS_SWITCH_TIMEOUT_ANSWER") ?? "take";
+  return value === "stay" || value === "leave" ? value : "take";
+}}
+"""
+
+ANCHOR_FACTORY = "function createSessionSwitchGuard(deps) {"
+ANCHOR_EARLY_RETURN = "        if (runs === 0 && !nested && !results && !questions) return;\n"
+INSERT_AFTER_EARLY_RETURN = """        const forcedAnswer = piSwitchForcedAnswer();
+        if (forcedAnswer === "take") return;
+        if (forcedAnswer === "stay") return { cancel: true };
+        if (forcedAnswer === "leave") {
+          leave = { sessionId, reason };
+          return;
+        }
+"""
+
+ANCHOR_SELECT = '        const choice = await ctx.ui.select(title, [STAY, TAKE, LEAVE], { signal: lifetime.signal, timeout: ctx.mode === "rpc" ? RPC_PROMPT_TIMEOUT_MS : void 0 });\n'
+PATCHED_SELECT = '        const choice = await ctx.ui.select(title, [STAY, TAKE, LEAVE], { signal: lifetime.signal, timeout: piSwitchPromptTimeoutMs(ctx.mode) });\n'
+
+ANCHOR_ABORT_CHECK = "        if (lifetime.signal.aborted || deps.state.currentSessionId !== sessionId) return { cancel: true };\n"
+INSERT_AFTER_ABORT = """        if (choice === void 0 && piSwitchEnv("PI_SUBAGENTS_SWITCH_PROMPT_TIMEOUT_MS")) {
+          const timeoutAnswer = piSwitchTimeoutAnswer();
+          if (timeoutAnswer === "take") return;
+          if (timeoutAnswer === "leave") {
+            leave = { sessionId, reason };
+            return;
+          }
+          return { cancel: true };
+        }
+"""
+
+
+def agent_dir() -> Path:
+    override = os.environ.get("PI_CODING_AGENT_DIR", "").strip()
+    return Path(override) if override else Path.home() / ".pi" / "agent"
+
+
+def backup_dir() -> Path:
+    return agent_dir() / "state" / "agent-handoff" / "pi-subagents-backup"
+
+
+def bundle_candidates() -> list[Path]:
+    home = Path.home()
+    roots = [
+        agent_dir() / "npm" / "node_modules" / "pi-subagents" / "bundle",
+        home / ".pi" / "npm" / "node_modules" / "pi-subagents" / "bundle",
+    ]
+    found: list[Path] = []
+    for root in roots:
+        if root.is_dir():
+            found.extend(sorted(root.glob("*.js")))
+    return found
+
+
+def find_targets() -> list[Path]:
+    targets = []
+    for path in bundle_candidates():
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if ANCHOR_FACTORY in text or MARK in text:
+            targets.append(path)
+    return targets
+
+
+def already_patched(text: str) -> bool:
+    return MARK in text and "piSwitchPromptTimeoutMs(ctx.mode)" in text
+
+
+def apply_patch(path: Path) -> str:
+    text = path.read_text(encoding="utf-8")
+    if already_patched(text):
+        return "already"
+    if ANCHOR_FACTORY not in text:
+        return "skip"
+    if text.count(ANCHOR_EARLY_RETURN) != 1 or text.count(ANCHOR_SELECT) != 1 or text.count(ANCHOR_ABORT_CHECK) != 1:
+        return "anchor-mismatch"
+
+    text = text.replace(ANCHOR_FACTORY, HELPERS + ANCHOR_FACTORY, 1)
+    text = text.replace(ANCHOR_EARLY_RETURN, ANCHOR_EARLY_RETURN + INSERT_AFTER_EARLY_RETURN, 1)
+    text = text.replace(ANCHOR_SELECT, PATCHED_SELECT, 1)
+    text = text.replace(ANCHOR_ABORT_CHECK, ANCHOR_ABORT_CHECK + INSERT_AFTER_ABORT, 1)
+
+    backup_dir().mkdir(parents=True, exist_ok=True)
+    backup = backup_dir() / path.name
+    if not backup.exists():
+        shutil.copy2(path, backup)
+    path.write_text(text, encoding="utf-8")
+    return "patched"
+
+
+def main(argv: list[str]) -> int:
+    mode = argv[1] if len(argv) > 1 else ""
+    targets = find_targets()
+    if not targets:
+        print("pi-subagents was not found (nothing to patch). Nothing to do.")
+        return 2
+
+    if mode == "--check":
+        missing = [p for p in targets if not already_patched(p.read_text(encoding="utf-8"))]
+        for path in targets:
+            print(f"[{'PASS' if path not in missing else 'FAIL'}] {path}")
+        if missing:
+            print("FAIL: patch missing; run pi-agent-handoff-patch")
+            return 1
+        print("PASS: patch in place")
+        return 0
+
+    if mode == "--revert":
+        restored = 0
+        for path in targets:
+            backup = backup_dir() / path.name
+            if backup.exists():
+                shutil.copy2(backup, path)
+                restored += 1
+                print(f"[reverted] {path}")
+        print(f"restored {restored}/{len(targets)}")
+        return 0 if restored else 1
+
+    states = {path: apply_patch(path) for path in targets}
+    for path, state in states.items():
+        print(f"[{state}] {path}")
+    if any(state == "anchor-mismatch" for state in states.values()):
+        print("Anchor mismatch: pi-subagents changed its bundle layout; open an issue against pi-agent-handoff.")
+        return 3
+    if not any(state in ("patched", "already") for state in states.values()):
+        print("Nothing patched.")
+        return 2
+    print("Done. Takes effect in new sessions; run /reload in a running one.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

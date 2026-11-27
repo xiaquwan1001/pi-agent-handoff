@@ -1,0 +1,280 @@
+import assert from "node:assert/strict";
+import { readFileSync, existsSync } from "node:fs";
+import test from "node:test";
+
+import { clearSwitchEnv, createHost, loadExtension, makeAgentDir } from "./harness.mjs";
+
+const BRIEF =
+	"Ship the release notes for pi-agent-handoff 0.1.0: read /home/me/pi-agent-handoff/CHANGELOG.md, " +
+	"add the 0.1.0 section, then verify with `npm run validate` and report the exit code.";
+
+async function setup({ config, bundle, ...options } = {}) {
+	const agent = makeAgentDir();
+	if (config) agent.writeConfig(config);
+	if (bundle) agent.writeBundle("chunk-test.js", bundle);
+	const mod = await loadExtension(agent.dir);
+	const host = createHost((pi) => mod.default(pi), options);
+	return { agent, mod, host };
+}
+
+test("registers the tool, the command and the session hooks", async () => {
+	const { agent, host } = await setup();
+	try {
+		assert.deepEqual(Object.keys(host.registrations.tools), ["session_handoff"]);
+		assert.ok(host.registrations.commands["handoff-new"]);
+		for (const event of ["agent_settled", "before_agent_start", "session_start"]) {
+			assert.equal(host.registrations.events[event]?.length, 1, `${event} handler`);
+		}
+		const tool = host.registrations.tools.session_handoff;
+		assert.ok(tool.promptSnippet && tool.promptGuidelines.length >= 2, "model-visible discovery fields");
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+// ---------------------------------------------------------------- brief validation
+
+test("rejects a brief that is too short", async () => {
+	const { agent, host } = await setup();
+	try {
+		const result = await host.tool({ brief: "do the thing" });
+		assert.equal(result.isError, true);
+		assert.match(result.content[0].text, /too short/);
+		assert.equal(host.sent.length, 0);
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+test("rejects a brief above 32 KiB and points at the file escape hatch", async () => {
+	const { agent, host } = await setup();
+	try {
+		const result = await host.tool({ brief: "x".repeat(40 * 1024) });
+		assert.equal(result.isError, true);
+		assert.match(result.content[0].text, /too large/);
+		assert.match(result.content[0].text, /reference its path/);
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+test("refuses non-interactive modes (session replacement is TUI-only)", async () => {
+	const { agent, host } = await setup({ mode: "rpc" });
+	try {
+		const result = await host.tool({ brief: BRIEF });
+		assert.equal(result.isError, true);
+		assert.match(result.content[0].text, /interactive session/);
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+// ---------------------------------------------------------------- happy path
+
+test("records the brief, ends the run, and dispatches the command once settled", async () => {
+	const { agent, host } = await setup({ sessionId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" });
+	try {
+		const result = await host.tool({ brief: BRIEF, goal: "ship 0.1.0" });
+		assert.equal(result.isError, undefined);
+		assert.equal(result.terminate, true);
+
+		const briefFile = result.details.briefFile;
+		assert.ok(briefFile && existsSync(briefFile), "brief persisted for audit");
+		const saved = readFileSync(briefFile, "utf8");
+		assert.match(saved, /from-session: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/);
+		assert.match(saved, /goal: ship 0\.1\.0/);
+		assert.ok(saved.includes(BRIEF));
+
+		// Nothing happens until the run settles; then the command is dispatched, not model input.
+		assert.equal(host.calls.newSession.length, 0);
+		await host.emit("agent_settled", {});
+		assert.deepEqual(host.sent, [{ text: "/handoff-new", opts: { expandPromptTemplates: true } }]);
+		assert.equal(host.calls.newSession.length, 0, "dispatching the command does not itself switch");
+
+		// The command performs the swap and kicks the replacement session.
+		await host.command("");
+		assert.equal(host.calls.newSession.length, 1);
+		assert.equal(host.calls.newSession[0].parentSession, "/tmp/parent-session.jsonl");
+		assert.equal(host.calls.newSession[0].duringAnswer, "take", "handoff always travels as take");
+		assert.equal(process.env.PI_SUBAGENTS_SWITCH_ANSWER, undefined, "one-shot answer restored");
+
+		assert.equal(host.calls.sendUserMessage.length, 1);
+		const kickoff = host.calls.sendUserMessage[0].text;
+		assert.ok(kickoff.startsWith("# ship 0.1.0\n\n"), "goal becomes the kickoff title");
+		assert.ok(kickoff.includes(BRIEF));
+		assert.match(kickoff, /handoff from the previous session/);
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+test("one handoff per run; a new user turn re-arms the per-run budget (debounce still applies)", async () => {
+	const { agent, host } = await setup();
+	try {
+		await host.tool({ brief: BRIEF });
+		const second = await host.tool({ brief: BRIEF });
+		assert.equal(second.isError, true);
+		assert.match(second.content[0].text, /second one/);
+
+		await host.emit("before_agent_start", {});
+		const third = await host.tool({ brief: BRIEF });
+		assert.equal(third.isError, true, "still inside the 15 s debounce window");
+		assert.match(third.content[0].text, /since the last handoff/, "re-armed: the per-run limit is gone, the debounce is what remains");
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+test("debounces handoffs that are closer than 15 s", async () => {
+	const { agent, host } = await setup();
+	try {
+		await host.tool({ brief: BRIEF });
+		await host.emit("before_agent_start", {});
+		const result = await host.tool({ brief: BRIEF });
+		assert.equal(result.isError, true);
+		assert.match(result.content[0].text, /since the last handoff/);
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+test("command without a brief fails loudly and does not switch", async () => {
+	const { agent, host } = await setup();
+	try {
+		await host.command("");
+		assert.match(host.notes.at(-1).message, /No brief available/);
+		assert.equal(host.calls.newSession.length, 0);
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+test("command reports a cancelled switch (another extension vetoed it)", async () => {
+	const { agent, host } = await setup({ cancelled: true });
+	try {
+		await host.command("a brief long enough to be accepted by the command path, no tool involved");
+		assert.match(host.notes.at(-1).message, /cancelled/);
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+// ---------------------------------------------------------------- config surface
+
+test("readConfig: defaults, overrides, and invalid values", async () => {
+	const agent = makeAgentDir();
+	try {
+		const mod = await loadExtension(agent.dir);
+		assert.deepEqual(mod.readConfig(), {
+			switchPolicy: "ask",
+			switchPromptTimeoutMs: 180_000,
+			switchTimeoutAnswer: "take",
+			minBriefChars: 40,
+		});
+
+		agent.writeConfig({ switchPolicy: "TAKE", switchPromptTimeoutMs: 0, switchTimeoutAnswer: "leave", minBriefChars: 12 });
+		assert.deepEqual(mod.readConfig(), {
+			switchPolicy: "take",
+			switchPromptTimeoutMs: 0,
+			switchTimeoutAnswer: "leave",
+			minBriefChars: 12,
+		});
+
+		agent.writeConfig({ switchPolicy: "nonsense", switchPromptTimeoutMs: -5, switchTimeoutAnswer: "wait", minBriefChars: 0 });
+		assert.deepEqual(mod.readConfig(), {
+			switchPolicy: "ask",
+			switchPromptTimeoutMs: 180_000,
+			switchTimeoutAnswer: "take",
+			minBriefChars: 40,
+		});
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+test("applySwitchPolicy mirrors the config into PI_SUBAGENTS_SWITCH_* env", async () => {
+	const agent = makeAgentDir();
+	try {
+		const mod = await loadExtension(agent.dir);
+
+		mod.applySwitchPolicy({ switchPolicy: "ask", switchPromptTimeoutMs: 0, switchTimeoutAnswer: "take", minBriefChars: 40 });
+		assert.equal(process.env.PI_SUBAGENTS_SWITCH_POLICY, undefined);
+		assert.equal(process.env.PI_SUBAGENTS_SWITCH_PROMPT_TIMEOUT_MS, undefined);
+		assert.equal(process.env.PI_SUBAGENTS_SWITCH_TIMEOUT_ANSWER, "take");
+
+		mod.applySwitchPolicy({ switchPolicy: "take", switchPromptTimeoutMs: 90_000, switchTimeoutAnswer: "leave", minBriefChars: 40 });
+		assert.equal(process.env.PI_SUBAGENTS_SWITCH_POLICY, "take");
+		assert.equal(process.env.PI_SUBAGENTS_SWITCH_PROMPT_TIMEOUT_MS, "90000");
+		assert.equal(process.env.PI_SUBAGENTS_SWITCH_TIMEOUT_ANSWER, "leave");
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+// ---------------------------------------------------------------- pi-subagents bridge
+
+test("subagentsPatchState distinguishes absent / unpatched / patched bundles", async () => {
+	const agent = makeAgentDir();
+	try {
+		const mod = await loadExtension(agent.dir);
+		assert.equal(mod.subagentsPatchState(), "absent");
+
+		const bundleDir = agent.writeBundle("chunk-guard.js", "function createSessionSwitchGuard(deps) {}");
+		assert.equal(mod.subagentsPatchState(), "unpatched");
+
+		agent.writeBundle("chunk-guard.js", "/* pi-switch-policy patch */\nfunction createSessionSwitchGuard(deps) {}");
+		assert.equal(mod.subagentsPatchState(bundleDir), "patched");
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+test("session_start warns when the pi-subagents guard is unpatched, stays quiet otherwise", async () => {
+	const { agent, host } = await setup({ bundle: "function createSessionSwitchGuard(deps) {}" });
+	try {
+		await host.emit("session_start", {}, host.newCtx());
+		assert.equal(host.notes.at(-1).kind, "warning");
+		assert.match(host.notes.at(-1).message, /unpatched/);
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+
+	const patched = await setup({ bundle: "/* pi-switch-policy patch */\nfunction createSessionSwitchGuard(deps) {}" });
+	try {
+		const before = patched.host.notes.length;
+		await patched.host.emit("session_start", {}, patched.host.newCtx());
+		assert.equal(patched.host.notes.length, before, "no warning when patched");
+	} finally {
+		patched.agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+test("subagent child processes never register the tool", async () => {
+	const agent = makeAgentDir();
+	const previous = process.env.PI_SUBAGENT_CHILD;
+	process.env.PI_SUBAGENT_CHILD = "1";
+	try {
+		const mod = await loadExtension(agent.dir);
+		const host = createHost((pi) => mod.default(pi));
+		assert.deepEqual(Object.keys(host.registrations.tools), []);
+	} finally {
+		if (previous === undefined) delete process.env.PI_SUBAGENT_CHILD;
+		else process.env.PI_SUBAGENT_CHILD = previous;
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
