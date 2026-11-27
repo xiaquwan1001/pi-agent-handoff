@@ -87,7 +87,10 @@ If a session switch has outstanding background subagent work, `pi-subagents` ask
 ("Stay here" / "Switch and take the work" / "Switch and leave the work here"). Only RPC mode gets a
 timeout, so in TUI an unattended switch — exactly what a handoff is — blocks forever.
 
-An upstream option is proposed to `nicobailon/pi-subagents`. Until it ships, this package ships an
+An upstream option is proposed and implemented in
+[nicobailon/pi-subagents#3382](https://github.com/nicobailon/pi-subagents/issues/3382) /
+[#3383](https://github.com/nicobailon/pi-subagents/pull/3383) (config `sessionSwitch.policy` /
+`promptTimeoutMs` / `timeoutAnswer`, defaults unchanged). Until it ships, this package ships an
 idempotent patcher:
 
 ```bash

@@ -11,5 +11,8 @@
   (`--check` / `--revert` supported; backups under `state/agent-handoff/pi-subagents-backup/`).
 - Config file `agent-handoff.json` (`switchPolicy`, `switchPromptTimeoutMs`, `switchTimeoutAnswer`,
   `minBriefChars`), mirrored into the environment on load and on every `session_start`.
+- Upstream proposal for the same knob: nicobailon/pi-subagents#3382 (issue) and #3383 (PR, config
+  `sessionSwitch.policy` / `promptTimeoutMs` / `timeoutAnswer`). The bundled patcher stays until that
+  lands, then `sessionSwitch.policy: "take"` replaces it.
 - Guards: TUI-only, one handoff per run, 15 s debounce, brief 40 chars – 32 KiB, subagent children
   excluded, and a session-start warning when the `pi-subagents` patch is missing.
