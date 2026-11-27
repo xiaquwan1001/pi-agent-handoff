@@ -1,6 +1,6 @@
 {
   "name": "pi-agent-handoff",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Agent-initiated session handoff for the Pi coding agent: the agent writes a self-contained brief, /new-equivalent session swap happens on its own, and the brief kicks off the replacement session.",
   "keywords": [
     "pi-package",

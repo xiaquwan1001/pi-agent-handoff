@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.1
+
+- Fix (bridge): `pi-agent-handoff-patch` no longer turns a dismissed `pi-subagents` prompt into an answer.
+  `ui.select` resolves `undefined` for Escape/ctrl+c *and* for its countdown, so an expiry is now only
+  honoured when the configured deadline actually passed (250 ms slack); a dismissal before it cancels the
+  switch, as the unpatched build does. The built-in RPC one-minute bound keeps cancelling too — only an
+  operator-set `switchPromptTimeoutMs` answers. Same fix as nicobailon/pi-subagents#3383 review finding.
+- Adds patcher tests: applies to the guard's bundle layout, idempotent, `--check` fails when unpatched,
+  `--revert` restores byte-identical content, and a changed upstream layout reports `anchor-mismatch`
+  instead of writing a half patch.
+
 ## 0.1.0
 
 - Initial release: `session_handoff` tool plus `/handoff-new` command. The agent writes a

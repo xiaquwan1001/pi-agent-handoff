@@ -75,10 +75,17 @@ INSERT_AFTER_EARLY_RETURN = """        const forcedAnswer = piSwitchForcedAnswer
 """
 
 ANCHOR_SELECT = '        const choice = await ctx.ui.select(title, [STAY, TAKE, LEAVE], { signal: lifetime.signal, timeout: ctx.mode === "rpc" ? RPC_PROMPT_TIMEOUT_MS : void 0 });\n'
-PATCHED_SELECT = '        const choice = await ctx.ui.select(title, [STAY, TAKE, LEAVE], { signal: lifetime.signal, timeout: piSwitchPromptTimeoutMs(ctx.mode) });\n'
+PATCHED_SELECT = (
+    "        const promptedAt = Date.now();\n"
+    '        const choice = await ctx.ui.select(title, [STAY, TAKE, LEAVE], { signal: lifetime.signal, timeout: piSwitchPromptTimeoutMs(ctx.mode) });\n'
+)
 
 ANCHOR_ABORT_CHECK = "        if (lifetime.signal.aborted || deps.state.currentSessionId !== sessionId) return { cancel: true };\n"
-INSERT_AFTER_ABORT = """        if (choice === void 0 && piSwitchEnv("PI_SUBAGENTS_SWITCH_PROMPT_TIMEOUT_MS")) {
+# `ui.select` resolves undefined for both a dismissal (Escape/ctrl+c) and the countdown, so only an elapsed
+# deadline may answer; anything earlier stays a cancel, exactly like the unpatched build.
+INSERT_AFTER_ABORT = """        const boundedMs = Number(piSwitchEnv("PI_SUBAGENTS_SWITCH_PROMPT_TIMEOUT_MS"));
+        const expired = Number.isFinite(boundedMs) && boundedMs > 0 && Date.now() - promptedAt >= boundedMs - 250;
+        if (choice === void 0 && piSwitchEnv("PI_SUBAGENTS_SWITCH_PROMPT_TIMEOUT_MS") && expired) {
           const timeoutAnswer = piSwitchTimeoutAnswer();
           if (timeoutAnswer === "take") return;
           if (timeoutAnswer === "leave") {
@@ -125,7 +132,7 @@ def find_targets() -> list[Path]:
 
 
 def already_patched(text: str) -> bool:
-    return MARK in text and "piSwitchPromptTimeoutMs(ctx.mode)" in text
+    return MARK in text and "piSwitchPromptTimeoutMs(ctx.mode)" in text and "promptedAt" in text
 
 
 def apply_patch(path: Path) -> str:
