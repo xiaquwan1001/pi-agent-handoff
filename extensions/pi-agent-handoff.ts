@@ -52,7 +52,7 @@ const SWITCH_POLICIES = ["ask", "take", "leave", "stay"] as const;
 
 const LOOP_HINT =
 	"\n\n---\n(This session was created by a handoff from the previous session; the brief above is the task. " +
-	"If you need more autonomous rounds, schedule them yourself (e.g. `grow_loop`). Any continuation " +
+	"If you need more autonomous rounds, keep the auto switch on yourself (`auto_switch`). Any continuation " +
 	"scheduled in the previous session died with it.)";
 
 export type HandoffConfig = {
