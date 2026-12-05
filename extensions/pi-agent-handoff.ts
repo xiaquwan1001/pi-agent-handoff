@@ -192,6 +192,34 @@ export function subagentsPatchState(bundleDir: string = SUBAGENTS_BUNDLE_DIR): "
 	return seesGuard ? "unpatched" : "absent";
 }
 
+/**
+ * Can an unattended handoff (`PI_AUTO_HANDOFF=auto`, nobody at the TUI) proceed with this patch state?
+ * This is a hard precondition, not a warning: without the patch the switch guard pops a TUI select
+ * with no timeout and the replacement session never starts, so the run would hang instead of fail.
+ */
+export function handoffAutoReadiness(
+	patchState: "absent" | "unpatched" | "patched",
+): { ok: true } | { ok: false; reason: string } {
+	if (patchState === "patched") return { ok: true };
+	return {
+		ok: false,
+		reason:
+			patchState === "absent"
+				? "pi-subagents is not installed under the agent npm dir, so its session-switch guard cannot be patched; an unattended handoff would block forever on the guard's select. Install it (`pi install npm:pi-subagents`), then run `pi-agent-handoff-patch`."
+				: "the installed pi-subagents bundle is unpatched (an install or upgrade rewrites it), so an unattended handoff would block forever on the guard's select. Run `pi-agent-handoff-patch` (`--check` inspects, `--revert` undoes).",
+	};
+}
+
+/** `PI_AUTO_HANDOFF=auto` means no human is watching; mirrors pi-auto's `handoffMode()`. */
+function inAutoMode(): boolean {
+	return (process.env.PI_AUTO_HANDOFF ?? "").trim().toLowerCase() === "auto";
+}
+
+/** Readiness gate applied at the two places a handoff actually starts. */
+function autoReadiness(): { ok: true } | { ok: false; reason: string } {
+	return inAutoMode() ? handoffAutoReadiness(subagentsPatchState()) : { ok: true };
+}
+
 export default function (pi: ExtensionAPI) {
 	if (inChildProcess()) return;
 
@@ -222,6 +250,14 @@ export default function (pi: ExtensionAPI) {
 			const goal = params.goal ? String(params.goal).trim() : undefined;
 			const fail = (text: string) => ({ content: [{ type: "text" as const, text }], details: {}, isError: true });
 
+			const readiness = autoReadiness();
+			if (!readiness.ok) {
+				// Hard precondition (D5): fall back to remind instead of starting a handoff that cannot finish.
+				return fail(
+					`Unattended handoff (PI_AUTO_HANDOFF=auto) is blocked: ${readiness.reason} ` +
+						"Falling back to remind mode: write the brief yourself and hand off with a human present, or patch and retry.",
+				);
+			}
 			if (brief.length < config.minBriefChars) {
 				return fail(
 					`Brief is too short (< ${config.minBriefChars} chars) to be self-contained. Include background, paths, to-dos and acceptance checks.`,
@@ -272,6 +308,14 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.notify(`Session replacement is TUI-only (current mode=${ctx.mode})`, "error");
 				return;
 			}
+			const readiness = autoReadiness();
+			if (!readiness.ok) {
+				ctx.ui.notify(
+					`Handoff blocked (PI_AUTO_HANDOFF=auto): ${readiness.reason} Staying in this session; fix it and retry, or hand off with a human present.`,
+					"error",
+				);
+				return;
+			}
 			await ctx.waitForIdle();
 
 			const parentSession = ctx.sessionManager.getSessionFile();
@@ -307,13 +351,14 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		applySwitchPolicy();
-		if (subagentsPatchState() === "unpatched") {
+		const patchState = subagentsPatchState();
+		if (patchState !== "patched") {
+			const readiness = handoffAutoReadiness(patchState);
+			const lead = inAutoMode()
+				? "PI_AUTO_HANDOFF=auto is blocked until the pi-subagents patch is in place:"
+				: "an unattended handoff can block on the pi-subagents switch guard:";
 			try {
-				ctx.ui.notify(
-					"pi-subagents switch guard is unpatched: an unattended handoff can block on its subagent prompt. " +
-						"Run `pi-agent-handoff-patch` (idempotent, `--check` / `--revert`).",
-					"warning",
-				);
+				ctx.ui.notify(`${lead} ${readiness.reason}`, "warning");
 			} catch {
 				/* no UI: nothing to warn with */
 			}

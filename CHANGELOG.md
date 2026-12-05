@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0 — 2026-12-05
+
+- Fix (loud failure): `PI_AUTO_HANDOFF=auto` (unattended) now treats "the `pi-subagents` patch is in
+  place" as a hard precondition instead of a session-start warning. New exported
+  `handoffAutoReadiness(patchState)` (`absent`/`unpatched` → `{ok:false, reason}`, `patched` → `{ok:true}`)
+  drives both entry points: the `session_handoff` tool returns `isError` with the reason (and leaves the
+  one-handoff-per-run budget untouched, so the caller can fall back to `remind`), and `/handoff-new`
+  notifies the reason and never swaps the session.
+- `npm run validate` now runs `bin/pi-agent-handoff-patch --check || [ $? -eq 2 ]`: rc=1 (installed but
+  unpatched) fails the gate, rc=2 (pi-subagents not installed) is allowed.
+- `pi-agent-handoff-patch --revert` records the bundle file set at patch time and verifies it after
+  restoring; a chunk left over from another version exits 4 with the file names to remove.
+
 ## 0.1.1
 
 - Fix (bridge): `pi-agent-handoff-patch` no longer turns a dismissed `pi-subagents` prompt into an answer.

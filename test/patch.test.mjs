@@ -109,3 +109,32 @@ test("exits quietly when pi-subagents is not installed", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("revert verifies the bundle file set and fails loudly on a leftover chunk", () => {
+  const f = fixture();
+  try {
+    assert.equal(f.run().status, 0);
+    // A version upgrade adds a chunk after the patch was applied; a plain revert would leave it behind.
+    writeFileSync(join(f.dir, "npm", "node_modules", "pi-subagents", "bundle", "chunk-next-version.js"), "// new chunk\n");
+
+    const reverted = f.run(["--revert"]);
+    assert.equal(reverted.status, 4, reverted.stdout);
+    assert.match(reverted.stdout, /does not match the backup set/);
+    assert.match(reverted.stdout, /chunk-next-version\.js/, "names the file to remove");
+    assert.equal(readFileSync(f.file, "utf8"), BUNDLE, "the target itself was still restored");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("revert reports an unchanged bundle set as verified", () => {
+  const f = fixture();
+  try {
+    assert.equal(f.run().status, 0);
+    const reverted = f.run(["--revert"]);
+    assert.equal(reverted.status, 0, reverted.stdout);
+    assert.match(reverted.stdout, /PASS: bundle file set matches the backup set/);
+  } finally {
+    f.cleanup();
+  }
+});

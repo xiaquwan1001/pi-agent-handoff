@@ -4,10 +4,50 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 /**
+ * Environment the *host* injects when this suite itself runs inside a subagent (or under the async
+ * runner). The extension deliberately refuses to register the tool there (`inChildProcess()`), which is
+ * correct product behaviour — so the suite must run in a controlled "not a child" environment, otherwise
+ * the same tests pass in a terminal and fail in an orchestrator.
+ */
+const HOST_ENV = [
+	"PI_SUBAGENT_CHILD",
+	"PI_SUBAGENT_DEPTH",
+	"PI_SUBAGENT_PARENT_SESSION",
+	"PI_SUBAGENT_RUN_ID",
+	"PI_SUBAGENT_INDEX",
+	"PI_ASYNC_NATIVE_RUNNER",
+	"PI_FABRIC_DEPTH",
+	"PI_FABRIC_AGENT_NAME",
+];
+
+const savedHostEnv = new Map(HOST_ENV.map((name) => [name, process.env[name]]));
+
+/** Delete the host's subagent markers so the extension loads as it does in a human session. */
+export function stripHostEnv() {
+	for (const name of HOST_ENV) delete process.env[name];
+}
+
+/** Put the host's original values back (called on process exit; tests must not leak state). */
+export function restoreHostEnv() {
+	for (const [name, value] of savedHostEnv) {
+		if (value === undefined) delete process.env[name];
+		else process.env[name] = value;
+	}
+}
+
+// Strip as soon as the harness loads, i.e. before any test imports the extension.
+stripHostEnv();
+process.on("exit", restoreHostEnv);
+
+/**
  * Loads the extension with a fresh agent dir so module-level paths point into the temp dir.
  * `PI_CODING_AGENT_DIR` must be set before the module is evaluated, hence the cache-busting query.
+ *
+ * `asChild: true` keeps the host's child markers so a test can assert the extension registers nothing
+ * in a subagent (then set `PI_SUBAGENT_CHILD=1` itself).
  */
-export async function loadExtension(agentDir) {
+export async function loadExtension(agentDir, { asChild = false } = {}) {
+	if (!asChild) stripHostEnv();
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	delete process.env.PI_AGENT_HANDOFF_CONFIG;
 	const mod = await import(`../extensions/pi-agent-handoff.ts?agentDir=${encodeURIComponent(agentDir)}`);
@@ -118,6 +158,7 @@ export function clearSwitchEnv() {
 		"PI_SUBAGENTS_SWITCH_TIMEOUT_ANSWER",
 		"PI_AGENT_HANDOFF_CONFIG",
 		"PI_CODING_AGENT_DIR",
+		"PI_AUTO_HANDOFF",
 	]) {
 		delete process.env[name];
 	}

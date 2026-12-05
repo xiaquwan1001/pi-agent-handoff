@@ -268,12 +268,84 @@ test("subagent child processes never register the tool", async () => {
 	const previous = process.env.PI_SUBAGENT_CHILD;
 	process.env.PI_SUBAGENT_CHILD = "1";
 	try {
-		const mod = await loadExtension(agent.dir);
+		// `asChild` keeps the marker this test just set (the harness otherwise strips host markers).
+		const mod = await loadExtension(agent.dir, { asChild: true });
 		const host = createHost((pi) => mod.default(pi));
 		assert.deepEqual(Object.keys(host.registrations.tools), []);
 	} finally {
 		if (previous === undefined) delete process.env.PI_SUBAGENT_CHILD;
 		else process.env.PI_SUBAGENT_CHILD = previous;
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+// ---------------------------------------------------------------- unattended (PI_AUTO_HANDOFF=auto)
+
+test("handoffAutoReadiness: only a patched bundle may start an unattended handoff", async () => {
+	const agent = makeAgentDir();
+	try {
+		const mod = await loadExtension(agent.dir);
+		const patched = mod.handoffAutoReadiness("patched");
+		assert.deepEqual(patched, { ok: true });
+		for (const state of ["unpatched", "absent"]) {
+			const blocked = mod.handoffAutoReadiness(state);
+			assert.equal(blocked.ok, false, state);
+			assert.match(blocked.reason, /pi-agent-handoff-patch/, `${state} must say what to run`);
+		}
+		assert.match(mod.handoffAutoReadiness("absent").reason, /install/i, "absent names the install step");
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+test("auto mode: the tool refuses with the reason instead of starting a handoff that would hang", async () => {
+	const { agent, host } = await setup({ bundle: "function createSessionSwitchGuard(deps) {}" });
+	process.env.PI_AUTO_HANDOFF = "auto";
+	try {
+		const blocked = await host.tool({ brief: BRIEF });
+		assert.equal(blocked.isError, true);
+		assert.match(blocked.content[0].text, /PI_AUTO_HANDOFF=auto/);
+		assert.match(blocked.content[0].text, /unpatched/);
+		assert.match(blocked.content[0].text, /remind/);
+		assert.equal(host.sent.length, 0, "no kickoff message");
+		assert.equal(host.calls.newSession.length, 0);
+
+		// The blocked attempt must not consume the one-handoff-per-run budget.
+		delete process.env.PI_AUTO_HANDOFF;
+		const allowed = await host.tool({ brief: BRIEF });
+		assert.equal(allowed.isError, undefined);
+		assert.equal(allowed.terminate, true);
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+test("auto mode: the /handoff-new command notifies the reason and never swaps the session", async () => {
+	const { agent, host } = await setup({ bundle: "function createSessionSwitchGuard(deps) {}" });
+	process.env.PI_AUTO_HANDOFF = "auto";
+	try {
+		await host.command(BRIEF);
+		assert.equal(host.calls.newSession.length, 0, "no session swap");
+		assert.equal(host.notes.at(-1).kind, "error");
+		assert.match(host.notes.at(-1).message, /PI_AUTO_HANDOFF=auto/);
+		assert.match(host.notes.at(-1).message, /pi-agent-handoff-patch/);
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+test("auto mode is satisfied once the bundle is patched", async () => {
+	const { agent, host } = await setup({ bundle: "/* pi-switch-policy patch */\nfunction createSessionSwitchGuard(deps) {}" });
+	process.env.PI_AUTO_HANDOFF = "auto";
+	try {
+		const result = await host.tool({ brief: BRIEF });
+		assert.equal(result.isError, undefined);
+		assert.equal(result.terminate, true);
+	} finally {
 		agent.cleanup();
 		clearSwitchEnv();
 	}

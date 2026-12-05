@@ -1,6 +1,6 @@
 {
   "name": "pi-agent-handoff",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Agent-initiated session handoff for the Pi coding agent: the agent writes a self-contained brief, /new-equivalent session swap happens on its own, and the brief kicks off the replacement session.",
   "keywords": [
     "pi-package",
@@ -46,10 +46,10 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test \"test/*.test.mjs\"",
+    "test": "env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_DEPTH -u PI_SUBAGENT_PARENT_SESSION -u PI_SUBAGENT_RUN_ID -u PI_SUBAGENT_INDEX -u PI_ASYNC_NATIVE_RUNNER -u PI_FABRIC_DEPTH -u PI_FABRIC_AGENT_NAME node --test \"test/*.test.mjs\"",
     "check": "node -e \"import('./extensions/pi-agent-handoff.ts').then(m=>console.log('pi-agent-handoff: import ok, default =', typeof m.default))\"",
     "pack:dry": "npm pack --dry-run",
-    "validate": "npm run test && npm run check && npm run pack:dry"
+    "validate": "npm run test && npm run check && (./bin/pi-agent-handoff-patch --check || [ $? -eq 2 ]) && npm run pack:dry"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.0.0",

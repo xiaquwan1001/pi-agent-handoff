@@ -21,13 +21,15 @@ Usage
 -----
     pi-agent-handoff-patch            apply (idempotent; no-op when already patched)
     pi-agent-handoff-patch --check    exit 0 = patched, 1 = missing/unpatched, 2 = not installed
-    pi-agent-handoff-patch --revert   restore the pre-patch file from the backup
+    pi-agent-handoff-patch --revert   restore the pre-patch files, then verify the bundle file set
+                                      (exit 4 when a chunk from another version is left over)
 
 `pi install npm:pi-subagents` rewrites `node_modules`, wiping the patch: re-run this afterwards
 (`pi-agent-handoff` warns at session start when it notices).
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -106,6 +108,47 @@ def backup_dir() -> Path:
     return agent_dir() / "state" / "agent-handoff" / "pi-subagents-backup"
 
 
+def manifest_path() -> Path:
+    """Which bundle files existed when each bundle dir was patched (chunk names change across versions)."""
+    return backup_dir() / "bundle-files.json"
+
+
+def read_manifest() -> dict[str, list[str]]:
+    try:
+        loaded = json.loads(manifest_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {str(k): list(v) for k, v in loaded.items() if isinstance(v, list)}
+
+
+def bundle_file_set(bundle_dir: Path) -> list[str]:
+    try:
+        return sorted(p.name for p in bundle_dir.glob("*.js") if p.is_file())
+    except OSError:
+        return []
+
+
+def record_bundle_files(bundle_dir: Path) -> None:
+    data = read_manifest()
+    data[str(bundle_dir)] = bundle_file_set(bundle_dir)
+    manifest_path().parent.mkdir(parents=True, exist_ok=True)
+    manifest_path().write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def bundle_set_drift(manifest: dict[str, list[str]]) -> list[str]:
+    """After a revert, a chunk the new version added (or dropped) leaves the bundle dir inconsistent."""
+    problems: list[str] = []
+    for raw_dir, names in manifest.items():
+        current = bundle_file_set(Path(raw_dir))
+        extra = sorted(set(current) - set(names))
+        missing = sorted(set(names) - set(current))
+        if extra:
+            problems.append(f"{raw_dir}: not in the backup set: {', '.join(extra)}")
+        if missing:
+            problems.append(f"{raw_dir}: restored set is missing: {', '.join(missing)}")
+    return problems
+
+
 def bundle_candidates() -> list[Path]:
     home = Path.home()
     roots = [
@@ -154,6 +197,7 @@ def apply_patch(path: Path) -> str:
     if not backup.exists():
         shutil.copy2(path, backup)
     path.write_text(text, encoding="utf-8")
+    record_bundle_files(path.parent)
     return "patched"
 
 
@@ -182,7 +226,21 @@ def main(argv: list[str]) -> int:
                 shutil.copy2(backup, path)
                 restored += 1
                 print(f"[reverted] {path}")
+            else:
+                print(f"[no backup] {path}")
         print(f"restored {restored}/{len(targets)}")
+        manifest = read_manifest()
+        if not manifest:
+            print("No recorded bundle file set (backup predates this check); skipping bundle-set verification.")
+            return 0 if restored else 1
+        drift = bundle_set_drift(manifest)
+        if drift:
+            print("FAIL: the bundle dir does not match the backup set; a chunk from another version is left over:")
+            for line in drift:
+                print(f"  {line}")
+            print("Reinstall pi-subagents (or remove the listed files) and re-run `--check`.")
+            return 4
+        print("PASS: bundle file set matches the backup set")
         return 0 if restored else 1
 
     states = {path: apply_patch(path) for path in targets}
