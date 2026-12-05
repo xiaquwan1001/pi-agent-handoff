@@ -8,6 +8,11 @@ Agent-initiated session handoff for the [Pi coding agent](https://github.com/ear
 agent writes a self-contained brief, a `/new`-equivalent session swap happens by itself, and the brief
 kicks off the replacement session.
 
+![handoff](docs/demo.png)
+
+*实机截图：交接完成后新会话的第一条消息就是上一个会话写的 brief（带 header 与「本会话由交接创建」提示），
+模型直接接着干。*
+
 ```bash
 pi install npm:pi-agent-handoff
 ```
