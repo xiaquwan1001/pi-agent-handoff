@@ -1,5 +1,8 @@
 # pi-agent-handoff
 
+> **本仓已归档（2026-12-06）**：源码与 git 历史已并入 monorepo `xiaquwan1001/pi-plugins`（路径 `pi-agent-handoff/`），本仓只读保留。npm 包仍独立发布：`pi-agent-handoff`。
+
+
 [![npm](https://img.shields.io/npm/v/pi-agent-handoff?color=blue)](https://www.npmjs.com/package/pi-agent-handoff)
 [![ci](https://github.com/xiaquwan1001/pi-agent-handoff/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaquwan1001/pi-agent-handoff/actions/workflows/ci.yml)
 [![license](https://img.shields.io/npm/l/pi-agent-handoff)](LICENSE)
