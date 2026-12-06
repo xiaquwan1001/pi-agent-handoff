@@ -168,7 +168,7 @@ test("command reports a cancelled switch (another extension vetoed it)", async (
 	}
 });
 
-test("a cancelled switch keeps the brief and restores the per-run budget, so the handoff can be retried", async () => {
+test("a cancelled switch keeps the brief (goal included), so /handoff-new can replay it at once", async () => {
 	const { agent, host } = await setup({ sessionId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", cancelled: 1 });
 	try {
 		const first = await host.tool({ brief: BRIEF, goal: "ship 0.1.0" });
@@ -181,13 +181,7 @@ test("a cancelled switch keeps the brief and restores the per-run budget, so the
 		assert.match(host.notes.at(-1).message, /retried/, "the message says the handoff is retryable");
 		assert.equal(host.calls.sendUserMessage.length, 0, "a vetoed swap never kicks off the replacement session");
 
-		// (1) The tool no longer claims a handoff already happened in this run.
-		const second = await host.tool({ brief: BRIEF });
-		assert.equal(second.isError, true);
-		assert.doesNotMatch(second.content[0].text, /already happened/, "the cancelled attempt must not consume the budget");
-		assert.match(second.content[0].text, /since the last handoff/, "only the 15 s debounce is left in the way");
-
-		// (2) The command still has the brief the model wrote: the next attempt swaps and kicks off with it.
+		// The restored snapshot keeps the brief and the goal, so a bare /handoff-new replays it.
 		await host.command("");
 		assert.equal(host.calls.newSession.length, 2);
 		assert.equal(host.calls.sendUserMessage.length, 1, "the retry reaches the replacement session");
@@ -197,6 +191,34 @@ test("a cancelled switch keeps the brief and restores the per-run budget, so the
 
 		// The brief file written by the tool is untouched, so a later retry (or /handoff-new <brief>) can replay it.
 		assert.ok(first.details.briefFile && existsSync(first.details.briefFile));
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+test("a cancelled switch also rolls the debounce clock back: the tool retry is accepted immediately", async () => {
+	const { agent, host } = await setup({ cancelled: 1 });
+	try {
+		await host.tool({ brief: BRIEF, goal: "ship 0.1.0" });
+		await host.emit("agent_settled", {});
+		await host.command("");
+		assert.match(host.notes.at(-1).message, /cancelled/);
+
+		// Recording the brief stamped the 15 s debounce clock; the veto must put it back, otherwise the
+		// "so it can be retried" notification is wrong for the next 15 s (the run just stalls).
+		const retry = await host.tool({ brief: BRIEF, goal: "ship 0.1.0" });
+		assert.equal(
+			retry.isError,
+			undefined,
+			`a cancelled attempt must restore the debounce clock, got: ${retry.content?.[0]?.text}`,
+		);
+		assert.equal(retry.terminate, true);
+
+		await host.command("");
+		assert.equal(host.calls.newSession.length, 2);
+		assert.equal(host.calls.sendUserMessage.length, 1, "the immediate retry reaches the replacement session");
+		assert.ok(host.calls.sendUserMessage[0].text.includes(BRIEF));
 	} finally {
 		agent.cleanup();
 		clearSwitchEnv();
@@ -218,10 +240,32 @@ test("a failing swap keeps the brief too (the error is re-thrown, not swallowed)
 
 		host.ctx.newSession = healthy;
 		const retry = await host.tool({ brief: BRIEF });
-		assert.doesNotMatch(retry.content[0].text, /already happened/, "a failed attempt must not consume the budget");
+		assert.equal(retry.isError, undefined, "a failed attempt must not consume the budget or the debounce clock");
 		await host.command("");
 		assert.equal(host.calls.sendUserMessage.length, 1, "the retry still carries the brief");
 		assert.ok(host.calls.sendUserMessage[0].text.includes(BRIEF));
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+test("a completed swap does not roll the debounce clock back: a second handoff inside 15 s is still refused", async () => {
+	const { agent, host } = await setup();
+	try {
+		await host.tool({ brief: BRIEF });
+		await host.emit("agent_settled", {});
+		await host.command("");
+		assert.equal(host.calls.sendUserMessage.length, 1, "the swap succeeded");
+		assert.match(host.notes.at(-1).message, /Handoff done/);
+
+		// A new turn re-arms the per-run budget; the 15 s window must still be in the way, otherwise the
+		// cancelled/retry rollback would have turned the debounce off.
+		await host.emit("before_agent_start", {});
+		const second = await host.tool({ brief: BRIEF });
+		assert.equal(second.isError, true);
+		assert.doesNotMatch(second.content[0].text, /already happened/);
+		assert.match(second.content[0].text, /since the last handoff/, "a successful swap keeps the debounce window");
 	} finally {
 		agent.cleanup();
 		clearSwitchEnv();

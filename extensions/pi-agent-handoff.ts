@@ -71,7 +71,18 @@ const DEFAULTS: HandoffConfig = {
 	minBriefChars: DEFAULT_MIN_BRIEF,
 };
 
-type Pending = { brief: string; goal?: string; from: string; briefFile?: string };
+type Pending = {
+	brief: string;
+	goal?: string;
+	from: string;
+	briefFile?: string;
+	/**
+	 * `lastHandoffAt` as it was before this attempt stamped the debounce clock. Recording the brief
+	 * starts the window, so a swap that is cancelled or fails must roll back to this value (not to the
+	 * value it finds at swap time) or the documented "it can be retried" is a lie for 15 s.
+	 */
+	debounceBefore: number;
+};
 
 let pending: Pending | undefined;
 let usedThisRun = false;
@@ -274,6 +285,7 @@ export default function (pi: ExtensionAPI) {
 				return fail(`Less than ${DEBOUNCE_MS / 1000}s since the last handoff; refusing.`);
 			}
 
+			const debounceBefore = lastHandoffAt;
 			usedThisRun = true;
 			lastHandoffAt = Date.now();
 			const briefFile = saveBrief(brief, {
@@ -282,7 +294,7 @@ export default function (pi: ExtensionAPI) {
 				cwd: ctx.cwd,
 				goal,
 			});
-			pending = { brief, goal, from: ctx.sessionManager.getSessionId(), briefFile };
+			pending = { brief, goal, from: ctx.sessionManager.getSessionId(), briefFile, debounceBefore };
 			return {
 				content: [
 					{
@@ -319,17 +331,21 @@ export default function (pi: ExtensionAPI) {
 			await ctx.waitForIdle();
 
 			const parentSession = ctx.sessionManager.getSessionFile();
-			// Snapshot before clearing: a cancelled or failing swap must put the brief and this run's handoff
-			// budget back, otherwise the brief only sits on disk, the new session never receives it, and the
-			// model can only get "already happened" if it retries (an unattended run stalls silently).
+			// Snapshot before clearing: a cancelled or failing swap must put the brief, this run's handoff
+			// budget and the debounce clock back, otherwise the brief only sits on disk, the new session never
+			// receives it, and the model can only get "already happened" (or "less than 15s") if it retries
+			// (an unattended run stalls silently). The clock baseline comes from the attempt itself: the tool
+			// stamped it when the brief was recorded, which is earlier than this point.
 			const attempt = pending;
 			const goal = attempt?.goal;
+			const previousLastHandoffAt = attempt?.debounceBefore ?? lastHandoffAt;
 			pending = undefined;
 			lastHandoffAt = Date.now();
 			const kickoff = buildKickoff(text, goal);
 			const rollback = () => {
 				pending = attempt;
 				usedThisRun = false;
+				lastHandoffAt = previousLastHandoffAt;
 			};
 
 			try {
@@ -345,14 +361,14 @@ export default function (pi: ExtensionAPI) {
 				if (result.cancelled) {
 					rollback();
 					ctx.ui.notify(
-						"Handoff cancelled by a session_before_switch handler; the brief is kept and this run's handoff budget is restored, so it can be retried (run /handoff-new again)",
+						"Handoff cancelled by a session_before_switch handler; the brief, this run's handoff budget and the 15 s debounce clock are all restored, so it can be retried right away (run /handoff-new again)",
 						"error",
 					);
 				}
 			} catch (error) {
 				rollback();
 				ctx.ui.notify(
-					`Handoff failed (${error instanceof Error ? error.message : String(error)}); the brief is kept, so it can be retried (run /handoff-new again)`,
+					`Handoff failed (${error instanceof Error ? error.message : String(error)}); the brief, this run's handoff budget and the 15 s debounce clock are restored, so it can be retried right away (run /handoff-new again)`,
 					"error",
 				);
 				throw error;
