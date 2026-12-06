@@ -168,6 +168,88 @@ test("command reports a cancelled switch (another extension vetoed it)", async (
 	}
 });
 
+test("a cancelled switch keeps the brief and restores the per-run budget, so the handoff can be retried", async () => {
+	const { agent, host } = await setup({ sessionId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", cancelled: 1 });
+	try {
+		const first = await host.tool({ brief: BRIEF, goal: "ship 0.1.0" });
+		assert.equal(first.isError, undefined);
+		await host.emit("agent_settled", {});
+
+		await host.command("");
+		assert.equal(host.calls.newSession.length, 1);
+		assert.match(host.notes.at(-1).message, /cancelled/);
+		assert.match(host.notes.at(-1).message, /retried/, "the message says the handoff is retryable");
+		assert.equal(host.calls.sendUserMessage.length, 0, "a vetoed swap never kicks off the replacement session");
+
+		// (1) The tool no longer claims a handoff already happened in this run.
+		const second = await host.tool({ brief: BRIEF });
+		assert.equal(second.isError, true);
+		assert.doesNotMatch(second.content[0].text, /already happened/, "the cancelled attempt must not consume the budget");
+		assert.match(second.content[0].text, /since the last handoff/, "only the 15 s debounce is left in the way");
+
+		// (2) The command still has the brief the model wrote: the next attempt swaps and kicks off with it.
+		await host.command("");
+		assert.equal(host.calls.newSession.length, 2);
+		assert.equal(host.calls.sendUserMessage.length, 1, "the retry reaches the replacement session");
+		const kickoff = host.calls.sendUserMessage[0].text;
+		assert.ok(kickoff.startsWith("# ship 0.1.0\n\n"), "the restored snapshot keeps the goal too");
+		assert.ok(kickoff.includes(BRIEF), "the restored snapshot keeps the brief");
+
+		// The brief file written by the tool is untouched, so a later retry (or /handoff-new <brief>) can replay it.
+		assert.ok(first.details.briefFile && existsSync(first.details.briefFile));
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+test("a failing swap keeps the brief too (the error is re-thrown, not swallowed)", async () => {
+	const { agent, host } = await setup();
+	try {
+		await host.tool({ brief: BRIEF });
+		await host.emit("agent_settled", {});
+
+		const healthy = host.ctx.newSession;
+		host.ctx.newSession = async () => {
+			throw new Error("switch hook exploded");
+		};
+		await assert.rejects(host.command(""), /switch hook exploded/, "the failure still surfaces");
+		assert.match(host.notes.at(-1).message, /retried/);
+
+		host.ctx.newSession = healthy;
+		const retry = await host.tool({ brief: BRIEF });
+		assert.doesNotMatch(retry.content[0].text, /already happened/, "a failed attempt must not consume the budget");
+		await host.command("");
+		assert.equal(host.calls.sendUserMessage.length, 1, "the retry still carries the brief");
+		assert.ok(host.calls.sendUserMessage[0].text.includes(BRIEF));
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
+test("a completed handoff still consumes the budget: no brief left for a second command", async () => {
+	const { agent, host } = await setup();
+	try {
+		await host.tool({ brief: BRIEF });
+		await host.emit("agent_settled", {});
+		await host.command("");
+		assert.equal(host.calls.newSession.length, 1);
+		assert.equal(host.calls.sendUserMessage.length, 1);
+
+		const second = await host.tool({ brief: BRIEF });
+		assert.equal(second.isError, true);
+		assert.match(second.content[0].text, /already happened/, "a swap that did happen keeps the one-per-run budget");
+
+		await host.command("");
+		assert.equal(host.calls.newSession.length, 1, "a successful swap does not leave a brief behind");
+		assert.match(host.notes.at(-1).message, /No brief available/);
+	} finally {
+		agent.cleanup();
+		clearSwitchEnv();
+	}
+});
+
 // ---------------------------------------------------------------- config surface
 
 test("readConfig: defaults, overrides, and invalid values", async () => {

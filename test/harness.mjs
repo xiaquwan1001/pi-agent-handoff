@@ -94,6 +94,10 @@ export function createHost(extension, options = {}) {
 		if (options.withNewSession !== false) {
 			ctx.newSession = async (opts) => {
 				calls.newSession.push({ parentSession: opts.parentSession, duringAnswer: process.env.PI_SUBAGENTS_SWITCH_ANSWER });
+				// `cancelled: true` vetoes every swap; `cancelled: N` vetoes the first N and lets the rest through.
+				const vetoed = options.cancelled === true || (typeof options.cancelled === "number" && calls.newSession.length <= options.cancelled);
+				// Pi contract: a `session_before_switch` handler that vetoes the swap means `withSession` never runs.
+				if (vetoed) return { cancelled: true };
 				const replacement = {
 					ui: { notify: (message, kind) => notes.push({ message: `[new] ${message}`, kind }) },
 					sendUserMessage: async (text, sendOpts) => {
@@ -101,7 +105,7 @@ export function createHost(extension, options = {}) {
 					},
 				};
 				await opts.withSession(replacement);
-				return { cancelled: options.cancelled ?? false };
+				return { cancelled: false };
 			};
 		}
 		return ctx;

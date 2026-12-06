@@ -319,21 +319,44 @@ export default function (pi: ExtensionAPI) {
 			await ctx.waitForIdle();
 
 			const parentSession = ctx.sessionManager.getSessionFile();
-			const goal = pending?.goal;
+			// Snapshot before clearing: a cancelled or failing swap must put the brief and this run's handoff
+			// budget back, otherwise the brief only sits on disk, the new session never receives it, and the
+			// model can only get "already happened" if it retries (an unattended run stalls silently).
+			const attempt = pending;
+			const goal = attempt?.goal;
 			pending = undefined;
 			lastHandoffAt = Date.now();
 			const kickoff = buildKickoff(text, goal);
+			const rollback = () => {
+				pending = attempt;
+				usedThisRun = false;
+			};
 
-			const result = await withTakeAnswer(() =>
-				ctx.newSession({
-					parentSession,
-					withSession: async (replacementCtx) => {
-						replacementCtx.ui.notify("Handoff done: the new session is starting", "info");
-						await replacementCtx.sendUserMessage(kickoff);
-					},
-				}),
-			);
-			if (result.cancelled) ctx.ui.notify("Handoff cancelled by a session_before_switch handler", "error");
+			try {
+				const result = await withTakeAnswer(() =>
+					ctx.newSession({
+						parentSession,
+						withSession: async (replacementCtx) => {
+							replacementCtx.ui.notify("Handoff done: the new session is starting", "info");
+							await replacementCtx.sendUserMessage(kickoff);
+						},
+					}),
+				);
+				if (result.cancelled) {
+					rollback();
+					ctx.ui.notify(
+						"Handoff cancelled by a session_before_switch handler; the brief is kept and this run's handoff budget is restored, so it can be retried (run /handoff-new again)",
+						"error",
+					);
+				}
+			} catch (error) {
+				rollback();
+				ctx.ui.notify(
+					`Handoff failed (${error instanceof Error ? error.message : String(error)}); the brief is kept, so it can be retried (run /handoff-new again)`,
+					"error",
+				);
+				throw error;
+			}
 		},
 	});
 
